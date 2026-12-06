@@ -1,6 +1,6 @@
 # BharatCRS — Multilingual Civic Grievance Redressal Platform
 
-**BharatCRS** is a multilingual civic issue reporting and grievance redressal platform built for **Bengaluru and Karnataka, India**. It uses the bundled **Karnataka fine-tuned Laya** checkpoint for multilingual complaint classification (English, Kannada, and Hindi), alongside a deterministic **LangGraph** workflow for priority scoring, Karnataka/BBMP department routing, SLA tracking, and MongoDB persistence.
+**BharatCRS** is a multilingual civic issue reporting and grievance redressal platform built for **Bengaluru and Karnataka, India**. It combines **Laya Indic (`LatentAILabs/laya-indic`)** for multilingual complaint classification (English, Kannada, and Hindi) with a deterministic rule-based **LangGraph** workflow for priority scoring, Karnataka/BBMP department routing, SLA tracking, and MongoDB persistence.
 
 ---
 
@@ -36,7 +36,7 @@
 - **Security:** Salted `PBKDF2-HMAC-SHA256` password hashing and `HS256` signed bearer tokens with role-based access control (`citizen`, `department`, `admin`).
 
 ### 3. Neuro-Symbolic AI Pipeline (`backend/app/graph/workflow.py`)
-1. **Fine-tuned Laya Classification (`app/models/services/laya_classifier.py`):** Loads the local `backend/models/laya-bharatcrs-karnataka` bundle and its trained `questions.json` schema. It predicts the primary domain and issue type across 6 civic domains:
+1. **Laya Indic Primary Classification (`app/models/services/laya_classifier.py`):** Singleton `LatentAILabs/laya-indic` model classifies multilingual text into 6 primary domains:
    - `Core Infrastructure & Public Works`
    - `Emergency, Safety & Accountability`
    - `Sanitation, Environment & Parks`
@@ -64,7 +64,6 @@
 │   │   ├── routers/         # /api/auth, /api/complaints, /api/departments, /api/officers, /api/admin
 │   │   ├── scheduler/       # Nightly Bengaluru 250m grid context refresh
 │   │   └── main.py          # FastAPI entrypoint & lifespan hooks
-│   ├── models/laya-bharatcrs-karnataka/ # Local fine-tuned checkpoint and tokenizer
 │   ├── .env.example         # Environment variable template (no secrets)
 │   └── requirements.txt
 ├── frontend/
@@ -96,9 +95,6 @@ copy .env.example .env
 
 # Install dependencies (if not already installed in venv)
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
-
-# The fine-tuned model bundle must be present at backend/models/laya-bharatcrs-karnataka.
-# Override LAYA_MODEL_PATH in .env if you keep it elsewhere.
 
 # Start the FastAPI server
 .\venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
