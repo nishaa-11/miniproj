@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   Building2,
   ClipboardList,
+  CircleHelp,
 } from 'lucide-react';
 
 export function formatDate(isoString) {
@@ -92,6 +93,7 @@ export const DOMAIN_ICONS = {
   'Social Infrastructure & Public Health': Hospital,
   'Emergency, Safety & Accountability': AlertTriangle,
   'Urban Planning & Real Estate': Building2,
+  Miscellaneous: CircleHelp,
   Roads: CarFront,
   Water: Droplets,
   Electricity: Zap,

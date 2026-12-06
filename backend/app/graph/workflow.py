@@ -13,6 +13,7 @@ Exactly 5 agents per PRD flowchart:
 """
 from datetime import datetime, timezone
 from math import asin, cos, radians, sin, sqrt
+import re
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -56,6 +57,15 @@ def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     Δλ = radians(lon2 - lon1)
     a = sin(Δφ/2)**2 + cos(φ1) * cos(φ2) * sin(Δλ/2)**2
     return R * 2 * asin(sqrt(a))
+
+
+def _complaint_directly_affects_vulnerable_people(text: str) -> bool:
+    """Require an explicit affected-group clue before proximity escalates priority."""
+    return bool(re.search(
+        r"\b(?:school|student|child|children|kid|kids|hospital|clinic|patient|elderly|"
+        r"senior citizens?|anganwadi|daycare|ambulance)\b",
+        text.casefold(),
+    ))
 
 
 async def _resolve_ward_id(lat: float, lng: float) -> int | None:
@@ -110,14 +120,9 @@ async def _get_department_for_domain(primary_domain: str, sub_domain: str, safet
     Lightweight department lookup used inside priority node to get E metric.
     Sub-step of Agent 3 — not a separate node.
     """
-    if safety_flag:
-        return "Emergency Response Unit"
     config = await config_col().find_one({"_id": "routing_rules"})
-    if not config:
-        return "BBMP General"
-    domain_map = config.get("domain_to_department", {})
-    sub_map = domain_map.get(primary_domain, {})
-    return sub_map.get(sub_domain) or (next(iter(sub_map.values())) if sub_map else "BBMP General")
+    department, _ = lookup_department(config, primary_domain, sub_domain, safety_flag)
+    return department
 
 
 # ─── Agent 1: Neural Perception & Normalization ───────────────────────────────
@@ -126,13 +131,15 @@ async def perception_node(state: GraphState) -> GraphState:
     """
     Agent 1: LLM-powered classification and normalization.
     THE ONLY NODE that calls an LLM.
-    Falls back to deterministic symbolic perception if LLM/API fails so complaints
-    still get routed to the concerned department instead of being stranded.
+    If Laya fails, save the complaint for human review; never invent a department.
     """
     request = state["request"]
+    classification_text = " ".join(
+        part.strip() for part in (request.get("title") or "", request["raw_text"]) if part and part.strip()
+    )
     try:
         perception_output, needs_human_review = await run_perception_agent(
-            complaint_text=request["raw_text"],
+            complaint_text=classification_text,
             city="Bangalore",
             ward_id=request.get("ward_id"),
             channel=request.get("submission_channel", "Web App"),
@@ -150,6 +157,11 @@ async def perception_node(state: GraphState) -> GraphState:
                 "severity_level": perception_output.severity_level,
                 "public_safety_flag": perception_output.public_safety_flag,
                 "confidence": perception_output.confidence,
+                "civic_relevance": perception_output.civic_relevance,
+                "classification_needs_review": needs_human_review,
+                "candidate_domain": perception_output.candidate_domain,
+                "is_valid_complaint": perception_output.is_valid_complaint,
+                "invalid_reason": perception_output.invalid_reason,
                 "classification_model": perception_output.classification_model,
                 "domain_probabilities": perception_output.domain_probabilities,
                 "perception_reasoning": perception_output.classification_reasoning,
@@ -160,7 +172,7 @@ async def perception_node(state: GraphState) -> GraphState:
         from app.agents.perception_agent import symbolic_fallback_perception
         print(f"[Perception] Laya classification failed, activating symbolic fallback: {e}")
         traceback.print_exc()
-        fallback_output, _ = symbolic_fallback_perception(
+        fallback_output, fallback_needs_review = symbolic_fallback_perception(
             request["raw_text"], error_reason=str(e)
         )
         return {
@@ -168,7 +180,7 @@ async def perception_node(state: GraphState) -> GraphState:
             "perception_output": fallback_output.model_dump(),
             "needs_human_review": True,
             "rules_triggered": state.get("rules_triggered", []) + ["RULE_LAYA_FALLBACK_USED"],
-            "decision_explanation": f"Laya Indic unavailable ({str(e)[:120]}); routed via symbolic fallback for human review.",
+            "decision_explanation": f"Laya Indic unavailable ({str(e)[:120]}); saved for human review without routing.",
             "domain_classification": {
                 "primary_domain": fallback_output.primary_domain,
                 "sub_domain": fallback_output.sub_domain,
@@ -177,6 +189,11 @@ async def perception_node(state: GraphState) -> GraphState:
                 "severity_level": fallback_output.severity_level,
                 "public_safety_flag": fallback_output.public_safety_flag,
                 "confidence": fallback_output.confidence,
+                "civic_relevance": fallback_output.civic_relevance,
+                "classification_needs_review": fallback_needs_review,
+                "candidate_domain": fallback_output.candidate_domain,
+                "is_valid_complaint": fallback_output.is_valid_complaint,
+                "invalid_reason": fallback_output.invalid_reason,
                 "classification_model": "symbolic-fallback",
                 "domain_probabilities": {},
                 "perception_reasoning": fallback_output.classification_reasoning,
@@ -279,6 +296,22 @@ async def priority_node(state: GraphState) -> GraphState:
     domain = state.get("domain_classification") or {}
     duplicate_result = state.get("duplicate_result") or {}
 
+    if domain.get("is_valid_complaint") is False or domain.get("primary_domain") == "Miscellaneous":
+        return {
+            **state,
+            "context_indicators": {},
+            "assigned_department": None,
+            "priority_result": {
+                "rfm_metrics": {"recency": 0.0, "frequency": 0.0, "executive_response_mean": 0.0},
+                "area_importance_score": None,
+                "base_score": 0.0,
+                "domain_risk_bonus": 0.0,
+                "equity_adjustment": 0.0,
+                "priority_score": 0.0,
+                "priority_class": "Low",
+            },
+        }
+
     # Resolve department for E metric via single source of truth in routing_agent
     safety_flag = domain.get("public_safety_flag", False)
     config = await config_col().find_one({"_id": "routing_rules"})
@@ -300,6 +333,8 @@ async def priority_node(state: GraphState) -> GraphState:
         ward_id=request.get("ward_id"),
         primary_domain=domain.get("primary_domain", ""),
         issue_type=domain.get("issue_type", ""),
+        severity_level=domain.get("severity_level", 5),
+        public_safety_flag=safety_flag,
         is_cascading_failure=duplicate_result.get("is_cascading_failure", False),
     )
 
@@ -332,6 +367,41 @@ async def routing_node(state: GraphState) -> GraphState:
     priority = state.get("priority_result") or {}
     context = state.get("context_indicators") or {}
     req = state.get("request", {})
+
+    classification_needs_review = domain.get("classification_needs_review", False)
+    if domain.get("primary_domain") == "Miscellaneous" or classification_needs_review:
+        is_low_confidence = domain.get("invalid_reason") == "low_confidence_classification"
+        is_unavailable = domain.get("invalid_reason") == "classification_unavailable"
+        is_miscellaneous = (
+            domain.get("primary_domain") == "Miscellaneous"
+            and not is_low_confidence
+            and not is_unavailable
+        )
+        explanation = (
+            "The report appears civic, but Laya Indic confidence was below 60%. "
+            "It was held for manual review and not routed to a municipal department."
+            if is_low_confidence
+            else "Automated classification was unavailable. The report was saved for manual review without department assignment."
+            if is_unavailable
+            else "Miscellaneous input was stored for moderation and was not routed to a municipal department."
+            if is_miscellaneous
+            else "Classification could not be matched confidently; the report was held for review without automatic routing."
+        )
+        rule = (
+            "RULE_LOW_CONFIDENCE_CLASSIFICATION_TO_MODERATION"
+            if is_low_confidence or not is_miscellaneous
+            else "RULE_MISCELLANEOUS_TO_MODERATION"
+        )
+        return {
+            **state,
+            "needs_human_review": True,
+            "routing_result": {},
+            "rules_triggered": state.get("rules_triggered", []) + [rule],
+            "decision_explanation": " ".join(
+                part for part in [state.get("decision_explanation", ""), explanation] if part
+            ).strip(),
+            "assigned_department": None,
+        }
     
     sub_time_raw = req.get("submission_timestamp")
     try:
@@ -350,7 +420,10 @@ async def routing_node(state: GraphState) -> GraphState:
         issue_type=domain.get("issue_type", "unknown"),
         priority_class=priority.get("priority_class", "Medium"),
         public_safety_flag=domain.get("public_safety_flag", False),
-        vulnerable_population_flag=context.get("vulnerable_population_flag", False),
+        vulnerable_population_flag=(
+            context.get("vulnerable_population_flag", False)
+            and _complaint_directly_affects_vulnerable_people(request.get("raw_text", ""))
+        ),
         submission_timestamp=sub_time,
     )
 
@@ -397,11 +470,11 @@ async def store_node(state: GraphState) -> GraphState:
 
     now = datetime.now(timezone.utc)
 
-    # Independent processing status vs review status:
-    # A complaint needing human verification still retains its assigned department & SLA.
+    # Low-confidence classifications have no route and remain in Human Review.
+    # Other review flags, such as an image mismatch, may retain their valid route.
     if routing and routing.get("assigned_department"):
         status = ComplaintStatus.ASSIGNED
-    elif error:
+    elif error or needs_human:
         status = ComplaintStatus.HUMAN_REVIEW
     else:
         status = ComplaintStatus.IN_PROCESS
@@ -519,16 +592,20 @@ async def store_node(state: GraphState) -> GraphState:
     }
 
     await complaints_col().insert_one(complaint_doc)
-    await audit_logs_col().insert_one({
+    try:
+        await audit_logs_col().insert_one({
         "complaint_id": report_id,
         "agent": "5_agent_pipeline_v3",
         "decision": f"Complaint processed → {status.value} | dept={routing.get('assigned_department', 'N/A')} | priority={priority.get('priority_class', 'N/A')}",
         "rules_triggered": state.get("rules_triggered", []),
         "timestamp": now,
         "manual_override": False,
-    })
+        })
+    except Exception as exc:
+        print(f"[Store] Complaint {report_id} saved; audit log write failed: {exc}")
     if routing.get("assigned_department"):
-        await get_db()["notifications"].insert_one({
+        try:
+            await get_db()["notifications"].insert_one({
             "title": f"New {priority.get('priority_class', 'Medium')} Complaint Assigned",
             "message": f"{report_id} assigned to {routing['assigned_department']}: {complaint_doc['common_metadata']['title']}",
             "type": "warning" if priority.get("priority_class") in ("Critical", "High") else "info",
@@ -538,7 +615,9 @@ async def store_node(state: GraphState) -> GraphState:
             "complaint_id": report_id,
             "read": False,
             "created_at": now,
-        })
+            })
+        except Exception as exc:
+            print(f"[Store] Complaint {report_id} saved; assignment notification write failed: {exc}")
 
     return state
 

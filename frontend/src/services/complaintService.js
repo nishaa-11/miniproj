@@ -12,7 +12,7 @@ export const complaintService = {
     return await fetchApi('/complaints', {
       method: 'POST',
       body: formData,
-      timeoutMs: 25000,
+      timeoutMs: 120000,
     });
   },
 

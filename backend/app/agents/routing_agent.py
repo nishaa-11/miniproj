@@ -27,14 +27,19 @@ DOMAIN_DEFAULT_DEPARTMENTS: dict[str, str] = {
     "Urban Planning & Real Estate": "BDA",
     "Social Infrastructure & Public Health": "Health Department",
     "Emergency, Safety & Accountability": "Fire & Safety Department",
+    "Miscellaneous": "BharatCRS Moderation Queue",
 }
 
 
 async def _load_routing_config() -> dict:
-    """Loads the routing rules from MongoDB config collection."""
+    """Loads the routing rules from MongoDB config collection, or safe defaults if DB config is empty."""
     doc = await config_col().find_one({"_id": "routing_rules"})
     if not doc:
-        raise RuntimeError("[Routing Agent] routing_rules config not found in DB.")
+        return {
+            "domain_to_department": {},
+            "sla_hours": {"Critical": 12, "High": 24, "Medium": 48, "Low": 72},
+            "safety_override_sla_hours": 4,
+        }
     return doc
 
 
@@ -58,6 +63,12 @@ def lookup_department(config: dict | None, primary_domain: str, sub_domain: str,
     for key, value in sub_map.items():
         if key.lower().replace(" ", "_") in sub_domain_lower or sub_domain_lower in key.lower().replace(" ", "_"):
             return value, f"normalized_subdomain:{key}"
+
+    if (
+        primary_domain == "Sanitation, Environment & Parks"
+        and sub_domain.lower() in {"parks", "parks & lakes", "park maintenance"}
+    ):
+        return "BBMP Parks", "parks_maintenance_default"
 
     if primary_domain in DOMAIN_DEFAULT_DEPARTMENTS:
         return DOMAIN_DEFAULT_DEPARTMENTS[primary_domain], f"domain_default:{primary_domain}"

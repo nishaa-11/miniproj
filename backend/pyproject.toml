@@ -6,3 +6,8 @@ name = "bharathcrs-backend"
 version = "1.0.0"
 description = "BharathCRS - Governance-Enforced Civic Complaint Resolution"
 requires-python = ">=3.11"
+dependencies = [
+    "laya>=0.4.19",
+    "torch>=2.4.0",
+    "transformers>=4.48.0",
+]

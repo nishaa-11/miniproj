@@ -20,8 +20,9 @@ langchain-ollama>=0.2.0
 scikit-learn>=1.5.0
 numpy>=1.26.0
 torch>=2.4.0
-transformers>=4.44.0
+transformers>=4.48.0
 onnxruntime>=1.19.0
+laya>=0.4.19
 
 # Config / Env
 python-dotenv>=1.0.0

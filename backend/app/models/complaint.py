@@ -53,6 +53,7 @@ class PrimaryDomain(str, Enum):
     URBAN_PLANNING = "Urban Planning & Real Estate"
     SOCIAL = "Social Infrastructure & Public Health"
     EMERGENCY = "Emergency, Safety & Accountability"
+    MISCELLANEOUS = "Miscellaneous"
 
 
 class PriorityClass(str, Enum):
@@ -253,6 +254,10 @@ class ComplaintSubmitResponse(BaseModel):
     priority_class: str | None = None
     sla_hours: int | None = None
     sla_deadline: datetime | None = None
+    is_valid_complaint: bool = True
+    civic_relevance: float | None = None
+    invalid_reason: str | None = None
+    candidate_domain: str | None = None
 
 
 class AdminOverrideRequest(BaseModel):

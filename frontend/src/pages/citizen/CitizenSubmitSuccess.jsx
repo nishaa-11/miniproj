@@ -1,24 +1,31 @@
-import { useNavigate } from 'react-router-dom';
-import { CheckCircle, List, PlusCircle } from 'lucide-react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { AlertTriangle, CheckCircle, List, PlusCircle } from 'lucide-react';
 
 export default function CitizenSubmitSuccess() {
   const navigate = useNavigate();
-  const complaintId = 'BHR-2024-' + String(Math.floor(Math.random() * 900) + 100);
+  const { state } = useLocation();
+  const complaintId = state?.complaintId;
+  const isValidComplaint = state?.isValidComplaint !== false;
+  const StatusIcon = isValidComplaint ? CheckCircle : AlertTriangle;
 
   return (
     <div style={{ maxWidth: 500, margin: '60px auto', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 24 }}>
       <div style={{
         width: 88, height: 88, borderRadius: '50%',
-        background: 'var(--color-success-light)',
+        background: isValidComplaint ? 'var(--color-success-light)' : '#FEF3C7',
         display: 'flex', alignItems: 'center', justifyContent: 'center',
         animation: 'popIn 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275)',
       }}>
-        <CheckCircle size={44} color="var(--color-success)" />
+        <StatusIcon size={44} color={isValidComplaint ? 'var(--color-success)' : '#B45309'} />
       </div>
 
       <div>
-        <h2 style={{ fontFamily: 'Poppins', fontSize: 28, fontWeight: 700, marginBottom: 8 }}>Complaint Submitted!</h2>
-        <p style={{ color: 'var(--color-neutral-600)', fontSize: 15 }}>Your complaint has been registered and will be reviewed shortly.</p>
+        <h2 style={{ fontFamily: 'Poppins', fontSize: 28, fontWeight: 700, marginBottom: 8 }}>
+          {isValidComplaint ? 'Complaint Submitted' : 'Report Saved as Invalid'}
+        </h2>
+        <p style={{ color: 'var(--color-neutral-600)', fontSize: 15 }}>
+          {state?.message || 'Your complaint has been registered and will be reviewed shortly.'}
+        </p>
       </div>
 
       <div style={{
@@ -26,8 +33,8 @@ export default function CitizenSubmitSuccess() {
         border: '1px solid var(--color-neutral-200)', width: '100%',
       }}>
         <p style={{ fontSize: 12, color: 'var(--color-neutral-600)', marginBottom: 6, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Complaint ID</p>
-        <p style={{ fontFamily: 'Poppins', fontSize: 26, fontWeight: 700, color: 'var(--color-primary)', marginBottom: 12 }}>{complaintId}</p>
-        <span className="badge badge-submitted" style={{ fontSize: 12 }}>Submitted — Under Review</span>
+        <p style={{ fontFamily: 'Poppins', fontSize: 22, fontWeight: 700, color: 'var(--color-primary)', marginBottom: 12 }}>{complaintId || 'See My Complaints for the report ID'}</p>
+        <span className="badge badge-submitted" style={{ fontSize: 12 }}>{state?.status || 'Submitted — Under Review'}</span>
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12, width: '100%' }}>

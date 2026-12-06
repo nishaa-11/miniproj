@@ -159,10 +159,20 @@ export default function CitizenSubmit() {
         formData.append('photo', files[0]); // Only taking the first photo for now
       }
 
-      await complaintService.submitComplaint(formData);
+      const result = await complaintService.submitComplaint(formData);
       setLoading(false);
-      addToast('Complaint submitted successfully!', 'success');
-      navigate('/citizen/submit/success');
+      addToast(
+        result.is_valid_complaint === false ? 'Report saved as invalid and held for review.' : 'Complaint submitted successfully!',
+        result.is_valid_complaint === false ? 'warning' : 'success'
+      );
+      navigate('/citizen/submit/success', {
+        state: {
+          complaintId: result.complaint_id,
+          status: result.status,
+          message: result.message,
+          isValidComplaint: result.is_valid_complaint !== false,
+        },
+      });
     } catch (err) {
       setLoading(false);
       addToast(err.message || 'Error submitting complaint', 'error');

@@ -10,5 +10,7 @@ node_modules/
 dist/
 build/
 
-bharatcrs_classifier.onnx
+laya-bharatcrs-karnataka.zip
 *.log
+backend/models/
+

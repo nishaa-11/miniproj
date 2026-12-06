@@ -275,17 +275,28 @@ async def list_notifications(
     role: str | None = Query(default=None),
     user_id: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
 ) -> list[dict]:
     db = get_db()
-    query: dict = {}
-    ors = []
-    if role:
-        ors.append({"target_role": role})
-        ors.append({"target_role": "all"})
-    if user_id:
-        ors.append({"target_user": user_id})
-    if ors:
-        query["$or"] = ors
+    current_role = current_user.get("role")
+    if current_role == "admin":
+        # Admins can see every issue notification across departments.
+        query: dict = {}
+    elif current_role == "department":
+        department_name = current_user.get("department_name")
+        ors = [{"target_role": "all"}]
+        if department_name:
+            ors.append({"target_role": "department", "department_name": department_name})
+        ors.append({"target_user": current_user.get("username")})
+        query = {"$or": ors}
+    else:
+        # Keep role-wide and user-specific notifications for citizen accounts.
+        ors = []
+        if role:
+            ors.extend(({"target_role": role}, {"target_role": "all"}))
+        if user_id:
+            ors.append({"target_user": user_id})
+        query = {"$or": ors} if ors else {}
 
     items = await db["notifications"].find(query).sort("created_at", -1).limit(limit).to_list(length=limit)
     return [_serialize(item) for item in items]

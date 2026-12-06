@@ -137,7 +137,16 @@ export default function CitizenTrackingDetail() {
             <div><strong>Subdomain:</strong> {domain.sub_domain || 'N/A'}</div>
             <div><strong>Severity:</strong> {domain.severity_level ?? 5}/10</div>
             <div><strong>Model:</strong> {domain.classification_model || 'laya-indic'} ({domain.confidence != null ? `${Math.round(domain.confidence * 100)}%` : 'N/A'})</div>
+            {domain.civic_relevance != null && <div><strong>Civic relevance:</strong> {Math.round(domain.civic_relevance * 100)}%</div>}
           </div>
+          {domain.is_valid_complaint === false && (
+            <div role="status" style={{ fontSize: 13, color: '#92400E', padding: '10px 12px', borderLeft: '3px solid #D97706', background: '#FFFBEB', borderRadius: 6 }}>
+              <strong>Invalid for automatic routing.</strong>{' '}
+              {domain.invalid_reason === 'low_confidence_classification'
+                ? `AI confidence was below 60%. The model's unverified suggestion was ${domain.candidate_domain || 'uncertain'}; this report was not assigned to a department.`
+                : 'This message was classified as spam, gibberish, or unrelated to civic services and was not assigned to a department.'}
+            </div>
+          )}
           {trace.decision_explanation && (
             <div style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', padding: '8px 12px', borderLeft: '3px solid var(--color-primary)', background: '#F4F8F5', borderRadius: 6 }}>
               <strong>Routing Explanation:</strong> {trace.decision_explanation}

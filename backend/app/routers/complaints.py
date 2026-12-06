@@ -18,9 +18,11 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from pydantic import BaseModel
 
 from app.agents.monitoring_agent import run_monitoring_agent
+from app.agents.priority_agent import run_priority_agent
+from app.agents.routing_agent import lookup_department
 from app.core.security import get_optional_user, require_roles
-from app.db.mongodb import audit_logs_col, complaints_col, department_metrics_col, get_db
-from app.graph.workflow import process_complaint
+from app.db.mongodb import audit_logs_col, complaints_col, config_col, department_metrics_col, get_db, users_col
+from app.graph.workflow import _complaint_directly_affects_vulnerable_people, process_complaint
 from app.models.complaint import (
     AdminOverrideRequest,
     CitizenFeedbackRequest,
@@ -44,67 +46,6 @@ def generate_report_id() -> str:
 
 # ─── POST /api/complaints/classify — Pre-Submission AI Preview ────────────────
 
-def _symbolic_classify_fallback(text: str) -> dict:
-    """Deterministic keyword classifier fallback when LLM/ONNX model is offline."""
-    t = text.lower()
-    rules = [
-        (["pothole", "road", "asphalt", "speed breaker", "bridge", "footpath", "manhole cover"],
-         "Core Infrastructure & Public Works", "Roads", "road_damage", "BBMP Roads Department", 7, False),
-        (["water", "pipe", "leak", "contamination", "drinking", "tap", "supply"],
-         "Core Infrastructure & Public Works", "Water Supply", "water_supply_failure", "BWSSB", 7, False),
-        (["drain", "sewage", "sewer", "stormwater", "clog", "waterlog", "overflow"],
-         "Core Infrastructure & Public Works", "Drainage/Sewerage", "drainage_sewage", "BWSSB", 7, False),
-        (["light", "lamp", "pole", "wire", "spark", "transformer", "electric", "blackout"],
-         "Core Infrastructure & Public Works", "Street Lighting", "street_lighting_failure", "BESCOM", 6, "spark" in t or "wire" in t),
-        (["garbage", "trash", "waste", "dump", "bin", "sanitation", "sweeping"],
-         "Sanitation, Environment & Parks", "Garbage & Waste", "waste_management", "BBMP Sanitation", 5, False),
-        (["mosquito", "dengue", "pest", "rat", "stray"],
-         "Sanitation, Environment & Parks", "Vector Control", "vector_pest_control", "Public Health Department", 6, False),
-        (["signal", "traffic", "junction", "crossing", "zebra", "parking", "bus"],
-         "Transportation & Traffic", "Traffic Signals", "traffic_signal_fault", "Traffic Police", 6, False),
-        (["fire", "collapse", "shock", "flood", "emergency", "danger", "fallen tree"],
-         "Emergency, Safety & Accountability", "Fire & Safety", "electrical_hazard", "Emergency Response Unit", 9, True),
-        (["school", "anganwadi", "hospital", "clinic", "food"],
-         "Social Infrastructure & Public Health", "Healthcare & Welfare", "public_health_service", "Health Department", 8, False),
-    ]
-    for keywords, domain, sub, issue, dept, sev, safety in rules:
-        if any(k in t for k in keywords):
-            priority = "Critical" if safety or sev >= 9 else "High" if sev >= 7 else "Medium"
-            reason = f"Matched {sub.lower()} indicators"
-            if any(k in t for k in ["school", "hospital", "children", "elderly", "ambulance"]):
-                priority = "High" if priority == "Medium" else priority
-                sev = min(10, sev + 1)
-                reason += " near sensitive public infrastructure (school/hospital proximity)."
-            else:
-                reason += " based on infrastructure impact assessment."
-            return {
-                "primary_domain": domain,
-                "sub_domain": sub,
-                "issue_type": issue,
-                "suggested_department": dept,
-                "severity_level": sev,
-                "priority_class": priority,
-                "sla_hours": 4 if safety else (12 if priority == "Critical" else 24 if priority == "High" else 48),
-                "public_safety_flag": safety,
-                "confidence": 0.86,
-                "reason": reason,
-                "engine": "Symbolic-Rule-Fallback",
-            }
-    return {
-        "primary_domain": "Core Infrastructure & Public Works",
-        "sub_domain": "Roads",
-        "issue_type": "road_damage",
-        "suggested_department": "BBMP Roads Department",
-        "severity_level": 5,
-        "priority_class": "Medium",
-        "sla_hours": 48,
-        "public_safety_flag": False,
-        "confidence": 0.72,
-        "reason": "Default municipal infrastructure routing applied.",
-        "engine": "Symbolic-Rule-Fallback",
-    }
-
-
 @router.post("/complaints/classify")
 async def preview_classification(payload: ClassifyPreviewRequest) -> dict:
     """
@@ -122,22 +63,93 @@ async def preview_classification(payload: ClassifyPreviewRequest) -> dict:
             ward_id=None,
             channel="Web App",
         )
-        est_priority = (
-            "Critical" if perception.public_safety_flag or perception.severity_level >= 9
-            else "High" if perception.severity_level >= 7
-            else "Medium" if perception.severity_level >= 4
-            else "Low"
+        if not perception.is_valid_complaint:
+            return {
+                "primary_domain": perception.primary_domain,
+                "candidate_domain": perception.candidate_domain,
+                "is_valid_complaint": False,
+                "invalid_reason": perception.invalid_reason,
+                "sub_domain": perception.sub_domain,
+                "issue_type": perception.issue_type,
+                "suggested_department": None,
+                "severity_level": perception.severity_level,
+                "priority_class": None,
+                "sla_hours": None,
+                "public_safety_flag": False,
+                "confidence": perception.confidence,
+                "civic_relevance": perception.civic_relevance,
+                "is_valid_complaint": perception.is_valid_complaint,
+                "invalid_reason": perception.invalid_reason,
+                "candidate_domain": perception.candidate_domain,
+                "classification_model": perception.classification_model,
+                "probabilities": perception.domain_probabilities,
+                "needs_human_review": True,
+                "reason": perception.classification_reasoning,
+                "rules_triggered": [
+                    "RULE_LOW_CONFIDENCE_CLASSIFICATION_TO_MODERATION"
+                    if perception.invalid_reason == "low_confidence_classification"
+                    else "RULE_MISCELLANEOUS_TO_MODERATION"
+                ],
+                "engine": f"IndiaCRS-NeuroSymbolic ({perception.classification_model})",
+            }
+        if needs_review:
+            return {
+                "primary_domain": perception.primary_domain,
+                "sub_domain": perception.sub_domain,
+                "issue_type": perception.issue_type,
+                "suggested_department": None,
+                "severity_level": perception.severity_level,
+                "priority_class": None,
+                "sla_hours": None,
+                "public_safety_flag": perception.public_safety_flag,
+                "confidence": perception.confidence,
+                "civic_relevance": perception.civic_relevance,
+                "is_valid_complaint": perception.is_valid_complaint,
+                "invalid_reason": perception.invalid_reason,
+                "candidate_domain": perception.candidate_domain,
+                "classification_model": perception.classification_model,
+                "probabilities": perception.domain_probabilities,
+                "needs_human_review": True,
+                "reason": perception.classification_reasoning,
+                "rules_triggered": [
+                    "RULE_LOW_CONFIDENCE_CLASSIFICATION_TO_MODERATION"
+                    if perception.confidence < 0.60
+                    else "RULE_CIVIC_RELEVANCE_UNCERTAIN_TO_REVIEW"
+                ],
+                "engine": f"IndiaCRS-NeuroSymbolic ({perception.classification_model})",
+            }
+        now = datetime.now(timezone.utc)
+        route_config = await config_col().find_one({"_id": "routing_rules"})
+        department, _ = lookup_department(
+            route_config,
+            perception.primary_domain,
+            perception.sub_domain,
+            perception.public_safety_flag,
+        )
+        priority, context, _ = await run_priority_agent(
+            submission_timestamp=now,
+            duplicate_report_count=0,
+            community_upvotes=0,
+            assigned_department=department,
+            latitude=payload.latitude,
+            longitude=payload.longitude,
+            primary_domain=perception.primary_domain,
+            issue_type=perception.issue_type,
+            severity_level=perception.severity_level,
+            public_safety_flag=perception.public_safety_flag,
+        )
+        vulnerable_affected = (
+            context.get("vulnerable_population_flag", False)
+            and _complaint_directly_affects_vulnerable_people(combined_text)
         )
         routing, rules, explanation = await run_routing_agent(
             primary_domain=perception.primary_domain,
             sub_domain=perception.sub_domain,
             issue_type=perception.issue_type,
-            priority_class=est_priority,
+            priority_class=priority.priority_class,
             public_safety_flag=perception.public_safety_flag,
-            vulnerable_population_flag=any(
-                k in combined_text.lower() for k in ["school", "hospital", "clinic", "elderly", "children"]
-            ),
-            submission_timestamp=datetime.now(timezone.utc),
+            vulnerable_population_flag=vulnerable_affected,
+            submission_timestamp=now,
         )
         return {
             "primary_domain": perception.primary_domain,
@@ -145,10 +157,15 @@ async def preview_classification(payload: ClassifyPreviewRequest) -> dict:
             "issue_type": perception.issue_type,
             "suggested_department": routing.assigned_department,
             "severity_level": perception.severity_level,
+            "priority_score": priority.priority_score,
             "priority_class": routing.sla_category.value,
             "sla_hours": routing.sla_hours,
             "public_safety_flag": perception.public_safety_flag,
             "confidence": perception.confidence,
+            "civic_relevance": perception.civic_relevance,
+            "is_valid_complaint": perception.is_valid_complaint,
+            "invalid_reason": perception.invalid_reason,
+            "candidate_domain": perception.candidate_domain,
             "classification_model": perception.classification_model,
             "probabilities": perception.domain_probabilities,
             "needs_human_review": needs_review,
@@ -237,6 +254,47 @@ async def submit_complaint(
     routing_res = final_state.get("routing_result") or {}
     priority_res = final_state.get("priority_result") or {}
 
+    account_deactivated = False
+    if (
+        current_user
+        and current_user.get("role") == "citizen"
+        and domain_cls.get("primary_domain") == "Miscellaneous"
+        and domain_cls.get("invalid_reason") == "spam_or_gibberish"
+    ):
+        # Count completed miscellaneous submissions against the authenticated account.
+        # The fifth report is retained for moderation/audit, then the account is disabled;
+        # existing bearer tokens are rejected by get_optional_user on subsequent requests.
+        username = current_user["username"]
+        try:
+            await users_col().update_one(
+                {"username": username},
+                {"$inc": {"miscellaneous_complaint_count": 1}},
+            )
+            account = await users_col().find_one(
+                {"username": username},
+                {"_id": 0, "miscellaneous_complaint_count": 1},
+            )
+            if (account or {}).get("miscellaneous_complaint_count", 0) >= 5:
+                await users_col().update_one(
+                    {"username": username},
+                    {"$set": {
+                        "active": False,
+                        "deactivated_reason": "Five miscellaneous or spam complaints",
+                        "deactivated_at": datetime.now(timezone.utc),
+                    }},
+                )
+                account_deactivated = True
+                await audit_logs_col().insert_one({
+                    "complaint_id": report_id,
+                    "agent": "miscellaneous_abuse_guard",
+                    "decision": "Citizen account deactivated after five miscellaneous complaints.",
+                    "rules_triggered": ["RULE_FIVE_MISCELLANEOUS_COMPLAINTS_ACCOUNT_DEACTIVATED"],
+                    "timestamp": datetime.now(timezone.utc),
+                    "manual_override": False,
+                })
+        except Exception as exc:
+            print(f"[AbuseGuard] Could not update miscellaneous report count for {username}: {exc}")
+
     if routing_res.get("assigned_department"):
         status = ComplaintStatus.ASSIGNED
         if "RULE_CLIP_IMAGE_MISMATCH" in rules_triggered:
@@ -247,14 +305,35 @@ async def submit_complaint(
             message = "Your complaint has been successfully submitted and routed to the appropriate department."
     else:
         status = ComplaintStatus.HUMAN_REVIEW
-        message = "Your complaint requires manual review."
+        if domain_cls.get("invalid_reason") == "low_confidence_classification":
+            message = (
+                "This report appears to be a civic complaint, but AI classification confidence was below 60%. "
+                "It was saved for manual review and was not assigned to a department."
+            )
+        elif domain_cls.get("primary_domain") == "Miscellaneous":
+            if domain_cls.get("invalid_reason") == "classification_unavailable":
+                message = "Automated classification was unavailable. This report was saved for manual review without department assignment."
+            else:
+                message = "This message was identified as spam or unrelated input and saved for moderation."
+        else:
+            message = "Your complaint requires manual review."
+
+    if account_deactivated:
+        message = (
+            "This report was recorded as miscellaneous. Your account was deactivated after "
+            "five miscellaneous reports; contact support if you believe this was an error."
+        )
 
     return ComplaintSubmitResponse(
         complaint_id=report_id,
         status=status,
         message=message,
         needs_human_review=needs_review,
-        review_status="Pending Review" if (needs_review or has_error) else "Verified",
+        review_status=(
+            "Invalid — Pending Review"
+            if domain_cls.get("is_valid_complaint") is False
+            else "Pending Review" if (needs_review or has_error) else "Verified"
+        ),
         primary_domain=domain_cls.get("primary_domain"),
         sub_domain=domain_cls.get("sub_domain"),
         issue_type=domain_cls.get("issue_type"),
@@ -262,6 +341,10 @@ async def submit_complaint(
         priority_class=priority_res.get("priority_class"),
         sla_hours=routing_res.get("sla_hours"),
         sla_deadline=routing_res.get("sla_deadline"),
+        is_valid_complaint=domain_cls.get("is_valid_complaint", True),
+        civic_relevance=domain_cls.get("civic_relevance"),
+        invalid_reason=domain_cls.get("invalid_reason"),
+        candidate_domain=domain_cls.get("candidate_domain"),
     )
 
 
@@ -531,6 +614,9 @@ async def upvote_complaint(report_id: str) -> dict:
         longitude=spatio.get("location", {}).get("longitude", 0.0),
         ward_id=spatio.get("administrative_unit", {}).get("ward_id"),
         primary_domain=domain_class.get("primary_domain", ""),
+        issue_type=domain_class.get("issue_type", ""),
+        severity_level=domain_class.get("severity_level", 5),
+        public_safety_flag=domain_class.get("public_safety_flag", False),
         context_indicators=context,
     )
 

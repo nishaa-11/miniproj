@@ -5,7 +5,22 @@ Initializes all 5 collections and creates necessary indexes on startup.
 """
 import os
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
-from pymongo import ASCENDING, GEOSPHERE, IndexModel
+from pymongo import ASCENDING, DESCENDING, GEOSPHERE
+
+REQUIRED_COLLECTIONS: tuple[str, ...] = (
+    "complaints",
+    "clusters",
+    "department_metrics",
+    "audit_logs",
+    "config",
+    "users",
+    "ward_metadata",
+    "context_cache",
+    "ward_context_cache",
+    "escalations",
+    "notifications",
+    "buildings",
+)
 
 # ─── Singleton Client ──────────────────────────────────────────────────────────
 
@@ -87,10 +102,11 @@ async def init_db() -> None:
 
     _db = _client[db_name]
 
+    await _create_collections()
     await _create_indexes()
     await _seed_config()
 
-    print(f"[DB] Connected to MongoDB: {db_name}")
+    print(f"[DB] Connected to MongoDB: {db_name} (empty-safe schema & indexes initialized)")
 
 
 async def close_db() -> None:
@@ -99,6 +115,15 @@ async def close_db() -> None:
     if _client:
         _client.close()
         print("[DB] MongoDB connection closed.")
+
+
+async def _create_collections() -> None:
+    """Explicitly creates all required collections if they do not already exist."""
+    db = get_db()
+    existing = set(await db.list_collection_names())
+    for name in REQUIRED_COLLECTIONS:
+        if name not in existing:
+            await db.create_collection(name)
 
 
 async def _create_indexes() -> None:
@@ -139,6 +164,9 @@ async def _create_indexes() -> None:
     await db["complaints"].create_index(
         "common_metadata.report_id", unique=True, name="idx_complaints_report_id"
     )
+    await db["complaints"].create_index(
+        "common_metadata.user_id", name="idx_complaints_user_id"
+    )
 
     # clusters collection indexes
     await db["clusters"].create_index(
@@ -168,6 +196,19 @@ async def _create_indexes() -> None:
     # users
     await db["users"].create_index("username", unique=True, name="idx_users_username")
 
+    # ward_context_cache
+    await db["ward_context_cache"].create_index("ward_id", unique=True, name="idx_ward_context_cache_id")
+
+    # notifications
+    await db["notifications"].create_index(
+        [("target_role", ASCENDING), ("created_at", DESCENDING)],
+        name="idx_notifications_role_created",
+    )
+    await db["notifications"].create_index("target_user", name="idx_notifications_user")
+
+    # buildings (geospatial density queries)
+    await db["buildings"].create_index([("loc", GEOSPHERE)], name="idx_buildings_loc")
+
     print("[DB] Indexes created successfully.")
 
 
@@ -191,6 +232,7 @@ async def _seed_config() -> None:
             },
             "Sanitation, Environment & Parks": {
                 "Garbage & Waste": "BBMP Sanitation",
+                "Parks & Lakes": "BBMP Parks",
                 "Drainage/Sewerage": "BWSSB",
                 "Environment": "Public Health Department",
                 "Vector Control": "Public Health Department",
@@ -334,19 +376,21 @@ async def _seed_config() -> None:
 
     from app.core.security import hash_password
 
-    # Seed Department Logins (with hashed passwords)
+    # Seed department-scoped logins (passwords are always stored as salted hashes).
+    # Refresh existing seeded accounts too, so local demo credentials stay usable.
     for dept in departments:
         username = dept.lower().replace(" ", "").replace("&", "and").replace("/", "")
-        existing_user = await db["users"].find_one({"username": username})
-        if not existing_user:
-            await db["users"].insert_one({
-                "username": username,
-                "password": hash_password("password123"),
-                "full_name": f"{dept} Officer",
+        await db["users"].update_one(
+            {"username": username},
+            {"$set": {
+                "password": hash_password("12345678"),
+                "full_name": f"{dept} Admin",
                 "department_name": dept,
                 "role": "department",
                 "active": True,
-            })
+            }},
+            upsert=True,
+        )
 
     # Admin User
     if not await db["users"].find_one({"username": "admin"}):

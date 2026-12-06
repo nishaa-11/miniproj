@@ -1,44 +1,24 @@
+"""Manual smoke check for the bundled Karnataka Laya classifier."""
+import json
+from pathlib import Path
 
-import thx01
+import laya
 
-print("Loading Laya Indic...")
-agent = thx01.load("LatentAILabs/laya-indic")
+MODEL_DIR = Path(__file__).resolve().parent / "models" / "laya-bharatcrs-karnataka"
 
-complaint = (
-    "There is a major water pipeline leakage near "
-    "Jayanagar 4th Block, Bengaluru. Water has been "
-    "flowing onto the road for two days."
-)
 
-schema = {
-    "domain": {
-        "type": "choice",
-        "instructions": (
-            "Classify this Bengaluru civic complaint "
-            "into the most appropriate primary domain."
-        ),
-        "criteria": {
-            "Core Infrastructure & Public Works":
-                "Water supply, pipelines, roads, streetlights and public infrastructure.",
-            "Emergency, Safety & Accountability":
-                "Immediate public safety risks, hazards and civic accountability.",
-            "Sanitation, Environment & Parks":
-                "Waste management, sewage, drainage, pollution and parks.",
-            "Social Infrastructure & Public Health":
-                "Public health, hospitals and community facilities.",
-            "Transportation & Traffic":
-                "Traffic management, public transport and road congestion.",
-            "Urban Planning & Real Estate":
-                "Land use, building violations, zoning and encroachment."
-        }
-    }
-}
+def main() -> None:
+    agent = laya.load(str(MODEL_DIR))
+    schema = json.loads((MODEL_DIR / "questions.json").read_text(encoding="utf-8"))
+    complaint = (
+        "There is a major water pipeline leakage near "
+        "Jayanagar 4th Block, Bengaluru. Water has been "
+        "flowing onto the road for two days."
+    )
+    result = agent.predict(complaint, schema)
+    print("Complaint:", complaint)
+    print("Fine-tuned Laya output:", result)
 
-print("\nRunning classification...")
-result = agent.system_one(complaint, schema)
 
-print("\nComplaint:")
-print(complaint)
-
-print("\nLaya output:")
-print(result)
+if __name__ == "__main__":
+    main()

@@ -24,6 +24,8 @@ from rapidfuzz import process, fuzz
 from app.models.complaint import DomainClassification, NormalizedInput, PrimaryDomain
 from app.models.services.laya_classifier import LayaClassificationError, classify_complaint_with_laya
 
+MAX_CIVIC_RELEVANCE_TO_REJECT = 0.20
+
 
 # ─── Valid Taxonomy Slugs + Canonical Labels for Fuzzy Mapping ────────────────
 
@@ -36,6 +38,7 @@ _SLUG_LABELS: dict[str, str] = {
     # Domain 2 — Sanitation, Environment & Parks
     "garbage overflow open dumping no collection uncollected waste": "waste_management",
     "dirty street unclean road litter littering waste accumulation": "waste_management",
+    "public park garden playground lake upkeep and maintenance": "park_maintenance",
     "mosquito breeding rats rodent pest": "vector_pest_control",
     "noise air pollution smoke odor": "environmental_pollution",
     "drainage overflow sewer manhole blocked drainage sewage overflow": "drainage_sewage",
@@ -68,24 +71,54 @@ _DOMAINS = [
     "Urban Planning & Real Estate",
     "Social Infrastructure & Public Health",
     "Emergency, Safety & Accountability",
+    "Miscellaneous",
 ]
 
 _DOMAIN_SUBDOMAINS = {
     "Core Infrastructure & Public Works": ["Roads", "Water Supply", "Drainage/Sewerage", "Street Lighting"],
-    "Sanitation, Environment & Parks": ["Garbage & Waste", "Drainage/Sewerage", "Vector Control", "Environment"],
+    "Sanitation, Environment & Parks": ["Parks & Lakes", "Garbage & Waste", "Drainage/Sewerage", "Vector Control", "Environment"],
     "Transportation & Traffic": ["Traffic Signals", "Parking", "Pedestrian Safety", "Public Transport"],
     "Urban Planning & Real Estate": ["Construction", "Zoning", "Demolition"],
     "Social Infrastructure & Public Health": ["Healthcare & Welfare", "Schools"],
     "Emergency, Safety & Accountability": ["Disaster Management", "Fire & Safety", "Corruption", "Structural Safety"],
+    "Miscellaneous": ["Spam or Unrelated Input"],
 }
 
 _DOMAIN_ALLOWED_SLUGS = {
     "Core Infrastructure & Public Works": {"road_damage", "water_supply_failure", "drainage_sewage", "street_lighting_failure"},
-    "Sanitation, Environment & Parks": {"waste_management", "drainage_sewage", "vector_pest_control", "environmental_pollution"},
+    "Sanitation, Environment & Parks": {"park_maintenance", "waste_management", "drainage_sewage", "vector_pest_control", "environmental_pollution"},
     "Transportation & Traffic": {"traffic_signal_fault", "parking_violation", "pedestrian_safety", "public_transport_failure"},
     "Urban Planning & Real Estate": {"illegal_construction", "encroachment", "unsafe_structure"},
     "Social Infrastructure & Public Health": {"public_health_service", "school_infrastructure"},
     "Emergency, Safety & Accountability": {"flooding", "electrical_hazard", "structural_collapse_risk", "civic_corruption"},
+    "Miscellaneous": {"spam_or_gibberish"},
+}
+
+_ISSUE_TYPE_SUBDOMAINS = {
+    "Core Infrastructure & Public Works": {
+        "road_damage": "Roads", "water_supply_failure": "Water Supply",
+        "drainage_sewage": "Drainage/Sewerage", "street_lighting_failure": "Street Lighting",
+    },
+    "Sanitation, Environment & Parks": {
+        "park_maintenance": "Parks & Lakes", "waste_management": "Garbage & Waste",
+        "drainage_sewage": "Drainage/Sewerage", "vector_pest_control": "Vector Control",
+        "environmental_pollution": "Environment",
+    },
+    "Transportation & Traffic": {
+        "traffic_signal_fault": "Traffic Signals", "parking_violation": "Parking",
+        "pedestrian_safety": "Pedestrian Safety", "public_transport_failure": "Public Transport",
+    },
+    "Urban Planning & Real Estate": {
+        "illegal_construction": "Construction", "encroachment": "Zoning",
+        "unsafe_structure": "Demolition",
+    },
+    "Social Infrastructure & Public Health": {
+        "public_health_service": "Healthcare & Welfare", "school_infrastructure": "Schools",
+    },
+    "Emergency, Safety & Accountability": {
+        "flooding": "Disaster Management", "electrical_hazard": "Fire & Safety",
+        "structural_collapse_risk": "Structural Safety", "civic_corruption": "Corruption",
+    },
 }
 
 
@@ -106,9 +139,13 @@ class PerceptionOutput(BaseModel):
 
     public_safety_flag: bool
     confidence: float = Field(ge=0.0, le=1.0)
+    civic_relevance: float = Field(default=0.5, ge=0.0, le=1.0)
     classification_model: str = "laya-indic"
     domain_probabilities: dict[str, float] = Field(default_factory=dict)
     classification_reasoning: str
+    candidate_domain: str | None = None
+    is_valid_complaint: bool = True
+    invalid_reason: str | None = None
 
 
 # ─── Lean System Prompt ───────────────────────────────────────────────────────
@@ -132,6 +169,7 @@ You ONLY classify and translate civic complaints.
    - "Urban Planning & Real Estate"
    - "Social Infrastructure & Public Health"
    - "Emergency, Safety & Accountability"
+   - "Miscellaneous" only for spam, gibberish, or input unrelated to civic services
 ✓ Pick the best sub_domain (e.g. Roads, Water Supply, Child Welfare)
 ✓ Describe the issue type in plain English (issue_type_candidate) — e.g. "pothole in road", "anganwadi food hygiene problem"
 ✓ Rate severity 1-10 based on danger to life, health, and infrastructure impact
@@ -278,6 +316,13 @@ def _resolve_domain_details(complaint_text: str, primary_domain: str) -> dict:
     Never overrides primary_domain.
     """
     t = complaint_text.lower()
+    if primary_domain == "Miscellaneous":
+        return {
+            "sub_domain": "Spam or Unrelated Input",
+            "issue_type": "spam_or_gibberish",
+            "severity_level": 1,
+            "public_safety_flag": False,
+        }
     domain_sub_rules = {
         "Core Infrastructure & Public Works": [
             (["water", "pipe", "leak", "drinking", "tap", "borewell", "supply", "ನೀರು", "ಪೈಪ್", "पानी", "पाइप"],
@@ -355,7 +400,7 @@ def _resolve_domain_details(complaint_text: str, primary_domain: str) -> dict:
         "Transportation & Traffic": ("Traffic Signals", "traffic_signal_fault", 6, False),
         "Urban Planning & Real Estate": ("Construction", "illegal_construction", 6, False),
         "Social Infrastructure & Public Health": ("Healthcare & Welfare", "public_health_service", 7, False),
-        "Emergency, Safety & Accountability": ("Fire & Safety", "electrical_hazard", 9, True),
+        "Emergency, Safety & Accountability": ("Emergency Triage", "public_safety_concern", 5, False),
     }
     sub, issue, sev, safety = defaults.get(primary_domain, ("Roads", "road_damage", 5, False))
     return {
@@ -373,34 +418,64 @@ async def run_perception_agent(
     channel: str = "Web App",
 ) -> tuple[PerceptionOutput, bool]:
     """
-    Runs the Perception Agent with Laya Indic (LatentAILabs/laya-indic) as the
-    primary multilingual domain classifier.
+    Runs the Perception Agent with the local Karnataka fine-tuned Laya classifier.
 
-    Laya Indic exclusively determines `primary_domain`, `confidence`, and
-    `domain_probabilities`. Secondary LLM/rule steps never overwrite Laya's domain.
+    Laya Indic supplies the domain prediction, confidence, and probabilities.
+    Other steps enrich issue details but do not overwrite its primary domain.
 
     Returns:
         (PerceptionOutput, needs_human_review)
     """
     laya_result = await classify_complaint_with_laya(complaint_text)
-    primary_domain = laya_result["domain"]
+    candidate_domain = laya_result["domain"]
     confidence = laya_result["confidence"]
+    civic_relevance = laya_result.get("civic_relevance", 0.5)
     probabilities = laya_result.get("probabilities", {})
+    if civic_relevance <= MAX_CIVIC_RELEVANCE_TO_REJECT:
+        primary_domain = "Miscellaneous"
+        invalid_reason = "spam_or_gibberish"
+    else:
+        # If civic relevance is positive but Miscellaneous won the domain choice,
+        # use Laya's strongest civic-domain probability as the review candidate.
+        civic_domain_probs = {
+            name: score for name, score in probabilities.items()
+            if name != "Miscellaneous"
+        }
+        if candidate_domain == "Miscellaneous":
+            if civic_domain_probs:
+                candidate_domain = max(civic_domain_probs, key=civic_domain_probs.get)
+                confidence = civic_domain_probs[candidate_domain]
+            else:
+                confidence = 0.0
+        primary_domain = candidate_domain
+        # Keep Laya's raw confidence for transparency, but do not block routing
+        # on a percentage threshold while the classifier is being tuned.
+        invalid_reason = None
 
     details = _resolve_domain_details(complaint_text, primary_domain)
+    model_issue_type = laya_result.get("issue_type")
+    model_issue_is_valid = model_issue_type in _DOMAIN_ALLOWED_SLUGS.get(primary_domain, set())
+    if model_issue_is_valid:
+        details["issue_type"] = model_issue_type
+        details["sub_domain"] = _ISSUE_TYPE_SUBDOMAINS.get(primary_domain, {}).get(
+            model_issue_type, details["sub_domain"]
+        )
     normalized_text = complaint_text
     issue_summary = complaint_text[:180].strip()
     inferred_language = "en"
     match_score = 100.0
-    reasoning = (
-        f"Classified by Laya Indic ({laya_result['model']}) as '{primary_domain}' "
-        f"with confidence {confidence:.4f}."
-    )
+    if invalid_reason == "spam_or_gibberish":
+        reasoning = laya_result.get("reason") or "Classified as spam, gibberish, or unrelated input; held for moderation."
+    else:
+        reasoning = (
+            f"Classified by Laya Indic ({laya_result['model']}) as '{primary_domain}' "
+            f"with confidence {confidence:.4f}."
+        )
 
     # Optional LLM enrichment for translation/summary/sub_domain ONLY — never overrides primary_domain
     provider = os.getenv("LLM_PROVIDER", "laya").lower()
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip("<>").strip()
-    if provider == "gemini" and api_key:
+    if primary_domain != "Miscellaneous" and provider == "gemini" and api_key:
         try:
             llm = _get_llm()
             messages = [
@@ -420,18 +495,16 @@ async def run_perception_agent(
 
             # Allow LLM to refine sub_domain only if it belongs to Laya's primary_domain
             llm_sub = llm_data.get("sub_domain")
-            if llm_sub in _DOMAIN_SUBDOMAINS.get(primary_domain, []):
+            if not model_issue_is_valid and llm_sub in _DOMAIN_SUBDOMAINS.get(primary_domain, []):
                 details["sub_domain"] = llm_sub
             candidate = llm_data.get("issue_type_candidate", "")
-            if candidate:
+            if candidate and not model_issue_is_valid:
                 slug, m_score = _fuzzy_map_issue_type(candidate, primary_domain)
                 if m_score >= 55:
                     details["issue_type"] = slug
                     match_score = m_score
-            if isinstance(llm_data.get("severity_level"), int):
-                details["severity_level"] = max(1, min(10, llm_data["severity_level"]))
-            if isinstance(llm_data.get("public_safety_flag"), bool):
-                details["public_safety_flag"] = llm_data["public_safety_flag"]
+            # Severity and safety remain grounded in deterministic complaint rules.
+            # Free-form model enrichment must not promote an ordinary issue to Critical.
         except Exception as llm_exc:
             print(f"[Perception] Optional LLM enrichment skipped ({llm_exc}); using Laya Indic + domain rules.")
 
@@ -447,79 +520,49 @@ async def run_perception_agent(
         severity_level=details["severity_level"],
         public_safety_flag=details["public_safety_flag"],
         confidence=confidence,
+        civic_relevance=civic_relevance,
         classification_model=laya_result["model"],
         domain_probabilities=probabilities,
         classification_reasoning=reasoning,
+        candidate_domain=candidate_domain,
+        # Weak model confidence means manual review, not that a civic report is invalid.
+        is_valid_complaint=invalid_reason != "spam_or_gibberish",
+        invalid_reason=invalid_reason,
     )
 
-    needs_human_review = perception.confidence < 0.40 or match_score < 55
+    # Confidence and civic-relevance percentages are informational only for now.
+    # Preserve the explicit low-relevance moderation path for obvious junk.
+    needs_human_review = not perception.is_valid_complaint
     return perception, needs_human_review
 
 
 # ─── Converters ───────────────────────────────────────────────────────────────
 
 def symbolic_fallback_perception(complaint_text: str, error_reason: str = "") -> tuple[PerceptionOutput, bool]:
-    """
-    Deterministic keyword-based perception fallback when external LLM / ONNX is unavailable.
-    Ensures complaints still receive valid domain, sub_domain, issue_type, and severity
-    so downstream Priority & Routing agents assign them to the right department.
-    """
-    t = complaint_text.lower()
-    rules = [
-        (["pothole", "road", "asphalt", "speed breaker", "bridge", "footpath", "manhole cover", "tar"],
-         "Core Infrastructure & Public Works", "Roads", "road_damage", 7, False),
-        (["water", "pipe", "leak", "contamination", "drinking", "tap", "supply", "borewell"],
-         "Core Infrastructure & Public Works", "Water Supply", "water_supply_failure", 7, False),
-        (["drain", "sewage", "sewer", "stormwater", "clog", "waterlog", "overflow", "gutter"],
-         "Core Infrastructure & Public Works", "Drainage/Sewerage", "drainage_sewage", 7, False),
-        (["light", "lamp", "pole", "wire", "spark", "transformer", "electric", "blackout", "bescom"],
-         "Core Infrastructure & Public Works", "Street Lighting", "street_lighting_failure", 6, "spark" in t or "wire" in t),
-        (["garbage", "trash", "waste", "dump", "bin", "sanitation", "sweeping", "rubbish"],
-         "Sanitation, Environment & Parks", "Garbage & Waste", "waste_management", 6, False),
-        (["mosquito", "dengue", "pest", "rat", "stray"],
-         "Sanitation, Environment & Parks", "Vector Control", "vector_pest_control", 6, False),
-        (["signal", "traffic", "junction", "crossing", "zebra", "parking", "bus", "metro"],
-         "Transportation & Traffic", "Traffic Signals", "traffic_signal_fault", 6, False),
-        (["fire", "collapse", "shock", "flood", "emergency", "danger", "fallen tree", "short circuit"],
-         "Emergency, Safety & Accountability", "Fire & Safety", "electrical_hazard", 9, True),
-        (["school", "anganwadi", "hospital", "clinic", "food"],
-         "Social Infrastructure & Public Health", "Healthcare & Welfare", "public_health_service", 8, False),
-        (["illegal construction", "encroachment", "building", "demolition"],
-         "Urban Planning & Real Estate", "Construction", "illegal_construction", 6, False),
-    ]
-
-    matched = None
-    for keywords, domain, sub, issue, sev, safety in rules:
-        if any(k in t for k in keywords):
-            matched = (domain, sub, issue, sev, safety, 0.82)
-            break
-
-    if not matched:
-        matched = ("Core Infrastructure & Public Works", "Roads", "road_damage", 5, False, 0.65)
-
-    domain, sub, issue, sev, safety, conf = matched
-    if any(k in t for k in ["school", "hospital", "children", "elderly", "ambulance"]):
-        sev = min(10, sev + 1)
-
-    reasoning = f"Rule-based fallback classified as {sub} ({domain})."
-    if error_reason:
-        reasoning += f" LLM fallback reason: {error_reason}"
-
+    """Fail safely when Laya is unavailable; never guess a civic domain by keywords."""
     perception = PerceptionOutput(
         raw_text=complaint_text,
         normalized_text=complaint_text,
         issue_summary=complaint_text[:180].strip(),
         inferred_language="en",
-        primary_domain=domain,
-        sub_domain=sub,
-        issue_type=issue,
-        issue_type_candidate=sub,
-        severity_level=sev,
-        public_safety_flag=safety,
-        confidence=conf,
-        classification_reasoning=reasoning,
+        primary_domain="Miscellaneous",
+        sub_domain="Classification unavailable",
+        issue_type="classification_unavailable",
+        issue_type_candidate="",
+        severity_level=1,
+        public_safety_flag=False,
+        confidence=0.0,
+        civic_relevance=0.5,
+        classification_model="classification-unavailable",
+        classification_reasoning=(
+            "Automated classification was unavailable. The report was saved for manual review "
+            "without assigning it to a department. " + error_reason[:200]
+        ).strip(),
+        candidate_domain=None,
+        is_valid_complaint=True,
+        invalid_reason="classification_unavailable",
     )
-    return perception, conf < 0.70
+    return perception, True
 
 
 def perception_to_normalized_input(p: PerceptionOutput) -> NormalizedInput:

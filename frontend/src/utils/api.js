@@ -75,8 +75,10 @@ export async function fetchApi(endpoint, options = {}) {
     return data;
   } catch (error) {
     clearTimeout(timeoutId);
+    if (error.name === 'AbortError') {
+      throw new Error('The request took too long. Your complaint may already have been saved; check My Complaints before submitting it again.');
+    }
     const isNetworkOrTimeout =
-      error.name === 'AbortError' ||
       error instanceof TypeError ||
       /failed to fetch|networkerror|load failed/i.test(error.message || '');
 

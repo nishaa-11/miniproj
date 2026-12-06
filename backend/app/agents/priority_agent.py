@@ -9,7 +9,8 @@ Responsibilities (all within this one agent):
   3c. RFM+A Scoring   — weighted formula with equity multiplier + domain bonus
 
 Priority Formula:
-  base_score = R×w_r + F×w_f + E×w_e + A_adjusted×w_a
+  operational_score = R×w_r + F×w_f + E×w_e + A_adjusted×w_a
+  base_score = 0.65×complaint_severity + 0.35×operational_score
   final      = min(10, base_score + domain_risk_bonus)
 
 Weights from MongoDB config (admin-adjustable):
@@ -42,6 +43,7 @@ DEFAULT_DOMAIN_RISK_BONUS = {
     "Sanitation, Environment & Parks": 0.5,
     "Transportation & Traffic": 0.3,
     "Urban Planning & Real Estate": 0.2,
+    "Miscellaneous": 0.0,
 }
 
 RECENCY_DECAY_HOURS = 72
@@ -294,6 +296,8 @@ async def run_priority_agent(
     ward_id: int | None = None,
     primary_domain: str = "",
     issue_type: str = "",
+    severity_level: int = 5,
+    public_safety_flag: bool = False,
     is_cascading_failure: bool = False,
     context_indicators: dict | None = None,   # optional pre-computed context
 ) -> tuple[PriorityAssessment, dict, int | None]:
@@ -377,10 +381,12 @@ async def run_priority_agent(
     area_adjusted = min(10.0, raw_area * equity_multiplier)
     equity_adjustment = area_adjusted - raw_area
 
-    # Base score
-    base_score = round(min(10.0, max(0.0,
+    # Operational context informs priority, but must not outweigh the actual issue.
+    operational_score = min(10.0, max(0.0,
         w_r * recency + w_f * frequency + w_e * exec_response_mean + w_a * area_adjusted
-    )), 2)
+    ))
+    severity_level = max(1, min(10, int(severity_level or 5)))
+    base_score = round(0.65 * severity_level + 0.35 * operational_score, 2)
 
     # Context Engine Dynamic Multipliers
     context_bonus = 0.0
@@ -413,9 +419,13 @@ async def run_priority_agent(
     # Domain risk bonus (admin-configurable)
     bonus_config = await _get_domain_risk_bonuses()
     domain_bonus = float(bonus_config.get(primary_domain, 0.0))
+    if not public_safety_flag:
+        domain_bonus = min(domain_bonus, 1.0)
     
     # Final Score
     final_score = round(min(10.0, base_score + domain_bonus + context_bonus), 2)
+    if public_safety_flag:
+        final_score = max(8.0, final_score)
 
     assessment = PriorityAssessment(
         rfm_metrics=RFMMetrics(
